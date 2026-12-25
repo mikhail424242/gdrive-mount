@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+show_one() {
+    local RAW_MOUNTPOINT="$1"
+    local MOUNTPOINT BASE_NAME PATH_HASH MOUNT_ID CACHE_DIR RC_ENV
+
+    MOUNTPOINT="$(realpath -m "$RAW_MOUNTPOINT")"
+    BASE_NAME="$(basename "$MOUNTPOINT" | tr -cd 'A-Za-z0-9._-')"
+    [[ -n "$BASE_NAME" ]] || BASE_NAME="mount"
+    PATH_HASH="$(printf '%s' "$MOUNTPOINT" | sha256sum | cut -c1-8)"
+    MOUNT_ID="${BASE_NAME}-${PATH_HASH}"
+
+    CACHE_DIR="$HOME/.cache/rclone/vfs-${MOUNT_ID}"
+    RC_ENV="$HOME/.cache/rclone/rc-${MOUNT_ID}.env"
+
+    # Совместимость со старым монтированием ~/gdrive
+    if [[ ! -f "$RC_ENV" && "$MOUNTPOINT" == "$HOME/gdrive" && -f "$HOME/.cache/rclone/gdrive-rc.env" ]]; then
+        RC_ENV="$HOME/.cache/rclone/gdrive-rc.env"
+        CACHE_DIR="$HOME/.cache/rclone/vfs-gdrive"
+    fi
+
+    if mountpoint -q "$MOUNTPOINT"; then
+        echo "Статус: СМОНТИРОВАН ($MOUNTPOINT)"
+    else
+        echo "Статус: НЕ смонтирован ($MOUNTPOINT)"
+        if [[ -d "$CACHE_DIR" ]]; then
+            echo "Размер локального кэша: $(du -sh "$CACHE_DIR" | cut -f1)"
+        fi
+        return 0
+    fi
+
+    if [[ ! -f "$RC_ENV" ]]; then
+        echo "RC-интерфейс недоступен."
+        return 0
+    fi
+
+    # shellcheck disable=SC1090
+    source "$RC_ENV"
+
+    local VFS_JSON CORE_JSON
+    VFS_JSON="$(rclone rc --url "http://$RC_ADDR" --user "$RC_USER" --pass "$RC_PASS" vfs/stats 2>/dev/null || true)"
+    CORE_JSON="$(rclone rc --url "http://$RC_ADDR" --user "$RC_USER" --pass "$RC_PASS" core/stats 2>/dev/null || echo '{}')"
+
+    if [[ -z "$VFS_JSON" ]]; then
+        echo "Не удалось получить статистику от rclone."
+        return 1
+    fi
+
+    python3 - "$VFS_JSON" "$CORE_JSON" <<'PY'
+import json, sys
+
+vfs = json.loads(sys.argv[1])
+core = json.loads(sys.argv[2])
+dc = vfs.get("diskCache", {})
+used_gb = dc.get("bytesUsed", 0) / (1024 ** 3)
+files = dc.get("files", 0)
+in_prog = dc.get("uploadsInProgress", 0)
+queued = dc.get("uploadsQueued", 0)
+errored = dc.get("erroredFiles", 0)
+
+print(f"Локальный кэш: {used_gb:.2f} ГБ (файлов: {files})")
+print(f"Выгрузка в облако: активно {in_prog}, в очереди {queued}, ошибок {errored}")
+
+transfers = core.get("transferring") or []
+if transfers:
+    print("Текущие передачи:")
+    for t in transfers:
+        name = t.get("name", "?")
+        pct = t.get("percentage", 0)
+        done_gb = t.get("bytes", 0) / (1024 ** 3)
+        tot_gb = t.get("size", 0) / (1024 ** 3)
+        spd_mb = (t.get("speedAvg") or t.get("speed") or 0) / (1024 ** 2)
+        eta = t.get("eta")
+        eta_str = f", осталось ~{int(eta // 60)}м {int(eta % 60)}с" if isinstance(eta, (int, float)) and eta >= 0 else ""
+        print(f"  - {name}: {pct}% ({done_gb:.2f}/{tot_gb:.2f} ГБ, {spd_mb:.1f} МБ/с{eta_str})")
+PY
+}
+
+if [[ "${1:-}" == "-a" || "${1:-}" == "--all" ]]; then
+    shopt -s nullglob
+    ENV_FILES=("$HOME/.cache/rclone"/rc-*.env "$HOME/.cache/rclone/gdrive-rc.env")
+    shopt -u nullglob
+    FOUND=0
+    for f in "${ENV_FILES[@]}"; do
+        [[ -f "$f" ]] || continue
+        FOUND=1
+        MP="$HOME/gdrive"
+        # shellcheck disable=SC1090
+        source "$f"
+        [[ -n "${MOUNTPOINT:-}" ]] && MP="$MOUNTPOINT"
+        show_one "$MP"
+        echo
+    done
+    if [[ "$FOUND" -eq 0 ]]; then
+        echo "Активных точек монтирования rclone не найдено."
+    fi
+else
+    show_one "${1:-$HOME/gdrive}"
+fi

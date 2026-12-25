@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+FORCE=0
+RAW_MOUNTPOINT="$HOME/gdrive"
+
+for arg in "$@"; do
+    case "$arg" in
+        -f|--force) FORCE=1 ;;
+        *) RAW_MOUNTPOINT="$arg" ;;
+    esac
+done
+
+MOUNTPOINT="$(realpath -m "$RAW_MOUNTPOINT")"
+BASE_NAME="$(basename "$MOUNTPOINT" | tr -cd 'A-Za-z0-9._-')"
+[[ -n "$BASE_NAME" ]] || BASE_NAME="mount"
+PATH_HASH="$(printf '%s' "$MOUNTPOINT" | sha256sum | cut -c1-8)"
+MOUNT_ID="${BASE_NAME}-${PATH_HASH}"
+
+CACHE_DIR="$HOME/.cache/rclone/vfs-${MOUNT_ID}"
+RC_ENV="$HOME/.cache/rclone/rc-${MOUNT_ID}.env"
+
+# Совместимость со старым монтированием ~/gdrive (до поддержки нескольких точек)
+if [[ ! -f "$RC_ENV" && "$MOUNTPOINT" == "$HOME/gdrive" && -f "$HOME/.cache/rclone/gdrive-rc.env" ]]; then
+    RC_ENV="$HOME/.cache/rclone/gdrive-rc.env"
+    CACHE_DIR="$HOME/.cache/rclone/vfs-gdrive"
+fi
+
+RC_VERIFIED_CLEAN=0
+
+if ! mountpoint -q "$MOUNTPOINT"; then
+    echo "Каталог не смонтирован: $MOUNTPOINT"
+    rm -f "$RC_ENV"
+    exit 0
+fi
+
+# Перед размонтированием проверяем, не идёт ли сейчас выгрузка из VFS-кэша
+if [[ "$FORCE" -eq 0 && -f "$RC_ENV" ]]; then
+    # shellcheck disable=SC1090
+    source "$RC_ENV"
+
+    WAITING=0
+    while true; do
+        VFS_JSON="$(rclone rc --url "http://$RC_ADDR" --user "$RC_USER" --pass "$RC_PASS" vfs/stats 2>/dev/null || true)"
+        if [[ -z "$VFS_JSON" ]]; then
+            break
+        fi
+
+        PENDING="$(jq -r '(.diskCache.uploadsInProgress // 0) + (.diskCache.uploadsQueued // 0)' <<< "$VFS_JSON")"
+        if [[ "$PENDING" -eq 0 ]]; then
+            RC_VERIFIED_CLEAN=1
+            if [[ "$WAITING" -eq 1 ]]; then
+                echo "Все файлы выгружены в Google Drive."
+            fi
+            break
+        fi
+
+        if [[ "$WAITING" -eq 0 ]]; then
+            echo "Внимание: ещё идёт выгрузка файлов в Google Drive. Жду завершения перед размонтированием..."
+            echo "(Нажмите Ctrl+C чтобы отменить, или используйте 'gdrive-umount --force \"$MOUNTPOINT\"' — файлы останутся в кэше и догрузятся при следующем gdrive-mount.)"
+            WAITING=1
+        fi
+
+        CORE_JSON="$(rclone rc --url "http://$RC_ADDR" --user "$RC_USER" --pass "$RC_PASS" core/stats 2>/dev/null || echo '{}')"
+        python3 - "$VFS_JSON" "$CORE_JSON" <<'PY'
+import json, sys
+
+vfs = json.loads(sys.argv[1])
+core = json.loads(sys.argv[2])
+dc = vfs.get("diskCache", {})
+in_prog = dc.get("uploadsInProgress", 0)
+queued = dc.get("uploadsQueued", 0)
+transfers = core.get("transferring") or []
+
+if transfers:
+    parts = []
+    for t in transfers:
+        name = t.get("name", "?")
+        pct = t.get("percentage", 0)
+        done_gb = t.get("bytes", 0) / (1024 ** 3)
+        tot_gb = t.get("size", 0) / (1024 ** 3)
+        spd_mb = (t.get("speedAvg") or t.get("speed") or 0) / (1024 ** 2)
+        eta = t.get("eta")
+        eta_str = f", осталось ~{int(eta // 60)}м {int(eta % 60)}с" if isinstance(eta, (int, float)) and eta >= 0 else ""
+        parts.append(f"{name}: {pct}% ({done_gb:.2f}/{tot_gb:.2f} ГБ, {spd_mb:.1f} МБ/с{eta_str})")
+    print(f"  [выгружается: {in_prog}, в очереди: {queued}] " + " | ".join(parts))
+else:
+    print(f"  [выгружается: {in_prog}, в очереди: {queued}] подготовка к выгрузке...")
+PY
+        sleep 3
+    done
+elif [[ "$FORCE" -eq 1 ]]; then
+    echo "Принудительное размонтирование (--force): незагруженные файлы останутся в локальном кэше и догрузятся при следующем gdrive-mount."
+fi
+
+echo "Размонтирую $MOUNTPOINT ..."
+if ! fusermount3 -u "$MOUNTPOINT"; then
+    echo "Не удалось размонтировать $MOUNTPOINT — возможно, каталог открыт в терминале или файловом менеджере." >&2
+    echo "Закройте открытые файлы/вкладки в $MOUNTPOINT и повторите gdrive-umount." >&2
+    exit 1
+fi
+
+rm -f "$RC_ENV"
+
+if [[ "$RC_VERIFIED_CLEAN" -eq 1 && -d "$CACHE_DIR" ]]; then
+    sleep 1
+    rm -rf "${CACHE_DIR:?}/"*
+    echo "Готово: $MOUNTPOINT размонтирован, локальный кэш очищен."
+else
+    echo "Готово: $MOUNTPOINT размонтирован (локальный кэш сохранён)."
+fi

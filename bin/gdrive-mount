@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REMOTE="${1:-gdrive:}"
+RAW_MOUNTPOINT="${2:-$HOME/gdrive}"
+MOUNTPOINT="$(realpath -m "$RAW_MOUNTPOINT")"
+
+BASE_NAME="$(basename "$MOUNTPOINT" | tr -cd 'A-Za-z0-9._-')"
+[[ -n "$BASE_NAME" ]] || BASE_NAME="mount"
+PATH_HASH="$(printf '%s' "$MOUNTPOINT" | sha256sum | cut -c1-8)"
+MOUNT_ID="${BASE_NAME}-${PATH_HASH}"
+
+CACHE_DIR="$HOME/.cache/rclone/vfs-${MOUNT_ID}"
+LOG_FILE="$HOME/.cache/rclone/mount-${MOUNT_ID}.log"
+RC_ENV="$HOME/.cache/rclone/rc-${MOUNT_ID}.env"
+RC_USER="rclone"
+
+mkdir -p "$MOUNTPOINT" "$CACHE_DIR" "$(dirname "$LOG_FILE")"
+
+if mountpoint -q "$MOUNTPOINT"; then
+    echo "Уже смонтировано: $MOUNTPOINT"
+    exit 0
+fi
+
+# Запрашиваем мастер-пароль, если не передан через переменную окружения
+if [[ -z "${RCLONE_CONFIG_PASS:-}" ]]; then
+    read -r -s -p "Мастер-пароль rclone: " RCLONE_CONFIG_PASS
+    echo
+fi
+
+# Быстрая локальная проверка пароля до запуска демона
+if ! RCLONE_CONFIG_PASS="$RCLONE_CONFIG_PASS" rclone listremotes >/dev/null 2>&1; then
+    unset RCLONE_CONFIG_PASS
+    echo "Ошибка: неверный мастер-пароль rclone (или не найден конфиг)." >&2
+    exit 1
+fi
+
+# Выбираем свободный локальный порт и генерируем одноразовый пароль для RC (только 127.0.0.1)
+RC_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
+RC_ADDR="127.0.0.1:${RC_PORT}"
+RC_PASS="$(head -c 24 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 24)"
+(
+    umask 077
+    printf 'REMOTE=%q\nMOUNTPOINT=%q\nCACHE_DIR=%q\nLOG_FILE=%q\nRC_ADDR=%q\nRC_USER=%q\nRC_PASS=%q\n' \
+        "$REMOTE" "$MOUNTPOINT" "$CACHE_DIR" "$LOG_FILE" "$RC_ADDR" "$RC_USER" "$RC_PASS" > "$RC_ENV"
+)
+
+echo "Монтирую $REMOTE -> $MOUNTPOINT ..."
+MOUNT_OK=1
+RCLONE_CONFIG_PASS="$RCLONE_CONFIG_PASS" rclone mount "$REMOTE" "$MOUNTPOINT" \
+    --daemon \
+    --rc \
+    --rc-addr "$RC_ADDR" \
+    --rc-user "$RC_USER" \
+    --rc-pass "$RC_PASS" \
+    --vfs-cache-mode full \
+    --vfs-cache-max-size 10G \
+    --vfs-cache-max-age 24h \
+    --vfs-write-back 5s \
+    --dir-cache-time 5m \
+    --poll-interval 1m \
+    --cache-dir "$CACHE_DIR" \
+    --log-file "$LOG_FILE" \
+    --log-level INFO || MOUNT_OK=0
+
+unset RCLONE_CONFIG_PASS RC_PASS
+
+if [[ "$MOUNT_OK" -eq 1 ]] && mountpoint -q "$MOUNTPOINT"; then
+    echo "Готово: $MOUNTPOINT смонтирован (кэш до 10G)."
+    if [[ "$MOUNTPOINT" == "$HOME/gdrive" ]]; then
+        echo "Статус выгрузки: gdrive-status"
+    else
+        echo "Статус выгрузки: gdrive-status \"$MOUNTPOINT\""
+    fi
+    echo "Лог: $LOG_FILE"
+else
+    rm -f "$RC_ENV"
+    echo "Не удалось смонтировать $MOUNTPOINT. Последние строки лога:" >&2
+    tail -n 20 "$LOG_FILE" >&2 || true
+    exit 1
+fi
